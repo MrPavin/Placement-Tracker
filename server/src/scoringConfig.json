@@ -1,0 +1,9 @@
+{
+  "winner1": { "overall": 20, "subject": 25 },
+  "winner2": { "overall": 15, "subject": 20 },
+  "winner3": { "overall": 10, "subject": 15 },
+  "certificationTier1": { "overall": 15, "subject": 20 },
+  "certificationTier2": { "overall": 10, "subject": 15 },
+  "certificationTier3": { "overall": 5, "subject": 10 },
+  "participation": { "overall": 2, "subject": 5 }
+}

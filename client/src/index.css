@@ -1,0 +1,60 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: light; }
+
+body {
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji";
+  background-color: #f9fafb;
+  color: #111827;
+}
+
+.card {
+  @apply bg-white border border-gray-200 rounded-lg shadow-sm;
+}
+
+.topbar {
+  @apply bg-white border-b border-gray-200;
+}
+
+.sidebar {
+  @apply bg-white;
+}
+
+.dark {
+  color-scheme: dark;
+}
+
+.dark body {
+  background-color: #020617; /* slate-950 */
+  color: #e5e7eb; /* gray-200 */
+}
+
+.dark .card {
+  @apply bg-slate-900 border-slate-700 shadow-sm;
+}
+
+.dark .topbar {
+  @apply bg-slate-900 border-slate-800;
+}
+
+.dark .sidebar {
+  @apply bg-slate-950;
+}
+
+/* Ensure readable text in dark mode for common shells */
+.dark .topbar,
+.dark .topbar * {
+  color: #e5e7eb;
+}
+
+.dark .sidebar,
+.dark .sidebar * {
+  color: #e5e7eb;
+}
+
+.dark .card,
+.dark .card * {
+  color: #e5e7eb;
+}
