@@ -1,448 +1,458 @@
 import express from 'express';
-import mongoose from 'mongoose';
-import Skill from '../models/Skill.js';
-import StudentSkill from '../models/StudentSkill.js';
-import StudentProfile from '../models/StudentProfile.js';
-import User from '../models/User.js';
-import Certificate from '../models/Certificate.js';
-import StudentCodingStats from '../models/StudentCodingStats.js';
-import RecruiterStudentStatus from '../models/RecruiterStudentStatus.js';
+import { col, COLLECTIONS, stamp, touch } from '../db/index.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import { recomputeStudent, buildCandidateDetail, getScoreRecord } from '../services/studentService.js';
+import { SKILL_BY_SLUG, ROLE_PRESETS, skillMeta } from '../services/skillCatalog.js';
+import { notify } from '../services/notify.js';
 
 const router = express.Router();
+router.use(requireAuth, requireRole('recruiter'));
 
-const ROLE_CONFIG = {
-  backend: {
-    key: 'backend',
-    label: 'Backend Engineer',
-    skills: ['data-structures', 'algorithms', 'node-js', 'databases']
-  },
-  frontend: {
-    key: 'frontend',
-    label: 'Frontend Engineer',
-    skills: ['data-structures', 'react', 'javascript', 'web-development']
-  },
-  dsa: {
-    key: 'dsa',
-    label: 'DSA-focused',
-    skills: ['data-structures', 'algorithms']
+const PIPELINE_STAGES = ['new', 'shortlisted', 'contacted', 'interviewing', 'offer', 'hired', 'rejected'];
+
+/**
+ * Score records are cached per student; this makes sure every student has one
+ * before a search runs (new sign-ups, or a fresh JSON store).
+ */
+async function allScoreRecords() {
+  const [students, cached] = await Promise.all([
+    col(COLLECTIONS.users).find({ role: 'student' }),
+    col(COLLECTIONS.skillScores).find({})
+  ]);
+
+  const byStudent = new Map(cached.map((record) => [record.studentId, record]));
+  const missing = students.filter((student) => !byStudent.has(student._id));
+
+  for (const student of missing) {
+    const record = await recomputeStudent(student._id);
+    if (record) byStudent.set(student._id, record);
   }
-};
 
-router.post('/role-search', async (req, res) => {
+  // Drop cached rows whose user was deleted.
+  const liveIds = new Set(students.map((s) => s._id));
+  return Array.from(byStudent.values()).filter((record) => liveIds.has(record.studentId));
+}
+
+/**
+ * Category based talent search.
+ *
+ * `skill=java` ranks every student by their Java score, highest first, which
+ * is the core recruiter workflow. `role=java-backend` ranks by a weighted
+ * multi-skill fit instead. Both accept the same filters.
+ */
+router.get('/search', async (req, res, next) => {
   try {
-    const { roleKey = 'backend', minScore = 0, limit = 50 } = req.body || {};
-    const role = ROLE_CONFIG[roleKey] || ROLE_CONFIG.backend;
+    const {
+      skill,
+      role,
+      min = 0,
+      availability,
+      graduationYear,
+      location,
+      institution,
+      q,
+      confidence,
+      sort = 'score',
+      limit = 60
+    } = req.query;
 
-    const roleSkills = await Skill.find({ slug: { $in: role.skills } });
-    if (!roleSkills.length) {
-      return res.json({ role: { key: role.key, label: role.label }, skills: [], candidates: [] });
+    if (skill && !SKILL_BY_SLUG.has(String(skill).toLowerCase())) {
+      return res.status(400).json({ error: `Unknown skill "${skill}"` });
+    }
+    if (role && !ROLE_PRESETS.some((preset) => preset.key === role)) {
+      return res.status(400).json({ error: `Unknown role "${role}"` });
     }
 
-    const skillIds = roleSkills.map(s => s._id);
-    const skillById = new Map(roleSkills.map(s => [String(s._id), { id: s._id, name: s.name, category: s.category }]));
+    const skillSlug = skill ? String(skill).toLowerCase() : null;
+    const minScore = Math.max(0, Math.min(10, Number(min) || 0));
+    const [pipelineRows, records] = await Promise.all([
+      col(COLLECTIONS.pipeline).find({ recruiterId: req.user.userId }),
+      allScoreRecords()
+    ]);
+    const pipelineByStudent = new Map(pipelineRows.map((row) => [row.studentId, row]));
 
-    const docs = await StudentSkill.find({ skillId: { $in: skillIds } });
+    const results = [];
 
-    const perStudent = new Map();
-    for (const d of docs) {
-      const sid = String(d.studentId);
-      const entry = perStudent.get(sid) || { studentId: d.studentId, total: 0, count: 0, bySkill: {} };
-      entry.total += d.skillScore || 0;
-      entry.count += 1;
-      const skillInfo = skillById.get(String(d.skillId));
-      if (skillInfo) {
-        entry.bySkill[skillInfo.name] = d.skillScore || 0;
+    for (const record of records) {
+      const skills = record.skills || [];
+      const matched = skillSlug ? skills.find((s) => s.slug === skillSlug) : null;
+      const roleFitEntry = role ? (record.roles || []).find((r) => r.key === role) : null;
+
+      // Ranking value: the searched skill, the role fit, or overall readiness.
+      let rank;
+      if (skillSlug) rank = matched?.score ?? 0;
+      else if (role) rank = roleFitEntry?.fit ?? 0;
+      else rank = (record.readiness?.overall || 0) / 10;
+
+      if (rank < minScore) continue;
+      if (skillSlug && !matched) continue;
+      // A zero role fit means no evidence in any of the role's skills - that
+      // is not a match, it is just an empty row.
+      if (role && rank <= 0) continue;
+      if (confidence && matched && matched.confidence !== confidence) continue;
+
+      const profile = record.profile || {};
+      if (availability && availability !== 'any') {
+        const value = profile.availability || 'full_time';
+        if (value !== availability && value !== 'both') continue;
       }
-      perStudent.set(sid, entry);
-    }
-
-    const minRaw = Number(minScore) || 0;
-    const min = Math.max(0, Math.min(10, minRaw));
-    const lim = Math.min(Number(limit) || 50, 200);
-
-    const candidates = Array.from(perStudent.values())
-      .map(e => ({
-        studentId: e.studentId,
-        roleReadiness: e.count ? (e.total / e.count) : 0,
-        bySkill: e.bySkill
-      }))
-      .filter(c => c.roleReadiness >= min)
-      .sort((a, b) => b.roleReadiness - a.roleReadiness)
-      .slice(0, lim);
-
-    const studentIds = candidates.map(c => c.studentId);
-    const [profiles, users] = await Promise.all([
-      StudentProfile.find({ userId: { $in: studentIds } }),
-      User.find({ _id: { $in: studentIds } }).select('name email')
-    ]);
-
-    const profileByUserId = new Map(profiles.map(p => [String(p.userId), p]));
-    const statusByStudentId = new Map(recruiterStatuses.map(rs => [String(rs.studentId), rs]));
-    const userById = new Map(users.map(u => [String(u._id), u]));
-
-    const enrichedCandidates = candidates.map(c => {
-      const key = String(c.studentId);
-      const prof = profileByUserId.get(key);
-      const status = statusByStudentId.get(key);
-      const usr = userById.get(key);
-      return {
-        ...c,
-        name: usr?.name,
-        email: usr?.email,
-        institution: prof?.institution || '',
-        degree: prof?.degree || '',
-        graduationYear: prof?.graduationYear || null,
-        location: prof?.location || '',
-        availability: prof?.availability || 'full_time'
-      };
-    });
-
-    res.json({
-      role: { key: role.key, label: role.label },
-      skills: roleSkills.map(s => ({ id: s._id, name: s.name, category: s.category })),
-      candidates: enrichedCandidates
-    });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Role search failed' });
-  }
-});
-
-// PUT /api/recruiter/students/:id/pipeline
-router.put('/students/:id/pipeline', async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!mongoose.isValidObjectId(id)) {
-      return res.status(400).json({ error: 'Invalid student id' });
-    }
-
-    const { pipelineStage, shortlisted } = req.body || {};
-
-    const update = {};
-    const allowedStages = ['new', 'contacted', 'interviewing', 'offer', 'hired', 'rejected'];
-    if (pipelineStage && allowedStages.includes(pipelineStage)) {
-      update.pipelineStage = pipelineStage;
-    }
-    if (typeof shortlisted === 'boolean') {
-      update.shortlisted = shortlisted;
-    }
-
-    if (!Object.keys(update).length) {
-      return res.status(400).json({ error: 'No updates provided' });
-    }
-
-    const doc = await RecruiterStudentStatus.findOneAndUpdate(
-      { studentId: id },
-      { $set: update, $setOnInsert: { studentId: id } },
-      { new: true, upsert: true, setDefaultsOnInsert: true }
-    );
-
-    res.json({
-      studentId: doc.studentId,
-      pipelineStage: doc.pipelineStage,
-      shortlisted: doc.shortlisted
-    });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to update pipeline' });
-  }
-});
-
-// GET /api/recruiter/students
-router.get('/students', async (req, res) => {
-  try {
-    const users = await User.find({ role: 'student' }).select('name email role');
-    if (!users.length) return res.json([]);
-
-    const userIds = users.map(u => u._id);
-
-    const [profiles, studentSkills, certs, codingStats, recruiterStatuses] = await Promise.all([
-      StudentProfile.find({ userId: { $in: userIds } }),
-      StudentSkill.find({ studentId: { $in: userIds } }),
-      Certificate.find({ studentId: { $in: userIds } }),
-      StudentCodingStats.find({ studentId: { $in: userIds } }),
-      RecruiterStudentStatus.find({ studentId: { $in: userIds } })
-    ]);
-
-    const allSkillIds = Array.from(new Set(studentSkills.map(s => String(s.skillId))));
-    const skillsMeta = allSkillIds.length
-      ? await Skill.find({ _id: { $in: allSkillIds } }).select('name')
-      : [];
-    const skillNameById = new Map(skillsMeta.map(s => [String(s._id), s.name]));
-
-    const skillsByStudent = new Map();
-    for (const s of studentSkills) {
-      const key = String(s.studentId);
-      const arr = skillsByStudent.get(key) || [];
-      arr.push(s);
-      skillsByStudent.set(key, arr);
-    }
-
-    const certsByStudent = new Map();
-    for (const c of certs) {
-      const key = String(c.studentId);
-      const arr = certsByStudent.get(key) || [];
-      arr.push(c);
-      certsByStudent.set(key, arr);
-    }
-
-    const codingByStudent = new Map();
-    for (const cs of codingStats) {
-      codingByStudent.set(String(cs.studentId), cs);
-    }
-
-    const profileByUserId = new Map(profiles.map(p => [String(p.userId), p]));
-
-    const result = users.map(u => {
-      const key = String(u._id);
-      const prof = profileByUserId.get(key);
-      const skillDocs = skillsByStudent.get(key) || [];
-      const certDocs = certsByStudent.get(key) || [];
-      const coding = codingByStudent.get(key);
-
-      // Skills summary
-      let avgSkill = 0;
-      let strengths = [];
-      if (skillDocs.length) {
-        avgSkill = skillDocs.reduce((sum, d) => sum + (d.skillScore || 0), 0) / skillDocs.length;
-        strengths = skillDocs
-          .slice()
-          .sort((a, b) => (b.skillScore || 0) - (a.skillScore || 0))
-          .slice(0, 3)
-          .map(d => skillNameById.get(String(d.skillId)) || 'Skill');
+      if (graduationYear && String(profile.graduationYear || '') !== String(graduationYear)) continue;
+      if (location && !String(profile.location || '').toLowerCase().includes(String(location).toLowerCase())) continue;
+      if (institution && !String(profile.institution || '').toLowerCase().includes(String(institution).toLowerCase())) continue;
+      if (q) {
+        const haystack = [record.name, record.email, profile.headline, profile.institution, profile.degree,
+          ...skills.map((s) => s.name)].join(' ').toLowerCase();
+        if (!haystack.includes(String(q).toLowerCase())) continue;
       }
-      const skillsComponent = Math.min(100, avgSkill * 10);
 
-      // Certification summary
-      const certTotals = certDocs.reduce((acc, c) => {
-        const overall = c.scores?.overall || 0;
-        const subjectScore = c.scores?.subjectScore || 0;
-        acc.overall += overall;
-        acc.subjects[c.subject] = (acc.subjects[c.subject] || 0) + subjectScore;
-        acc.counts[c.category] = (acc.counts[c.category] || 0) + 1;
-        return acc;
-      }, { overall: 0, subjects: {}, counts: {} });
+      const pipeline = pipelineByStudent.get(record.studentId);
 
-      const certComponent = Math.min(100, certTotals.overall || 0);
-
-      // Coding summary
-      const codingScore = coding?.overallScore || 0;
-      const codingComponent = Math.min(100, codingScore);
-      const growth = (coding?.history || []).map(h => h.score);
-
-      const score = Math.round(
-        0.4 * skillsComponent +
-        0.2 * certComponent +
-        0.4 * codingComponent
-      );
-
-      return {
-        id: u._id,
-        name: u.name,
-        email: u.email,
-        score,
-        strengths,
-        growth,
-        components: {
-          skills: skillsComponent,
-          certs: certComponent,
-          coding: codingComponent
+      results.push({
+        id: record.studentId,
+        name: record.name,
+        email: record.email,
+        avatarColor: record.avatarColor,
+        rank: Math.round(rank * 10) / 10,
+        matchedSkill: matched
+          ? {
+              slug: matched.slug,
+              name: matched.name,
+              score: matched.score,
+              confidence: matched.confidence,
+              accent: matched.accent,
+              components: matched.components
+            }
+          : null,
+        roleFit: roleFitEntry || null,
+        topSkills: skills.slice(0, 5).map(({ slug, name, score, accent, confidence: c }) => ({ slug, name, score, accent, confidence: c })),
+        readiness: record.readiness,
+        coding: { strength: record.coding?.strength || 0, platforms: (record.coding?.platforms || []).map((p) => p.platform) },
+        counts: record.counts,
+        bestRole: record.bestRole ? { key: record.bestRole.key, label: record.bestRole.label, fit: record.bestRole.fit } : null,
+        profile: {
+          headline: profile.headline || '',
+          institution: profile.institution || '',
+          degree: profile.degree || '',
+          branch: profile.branch || '',
+          graduationYear: profile.graduationYear || null,
+          location: profile.location || '',
+          availability: profile.availability || 'full_time'
         },
-        certSummary: {
-          overall: certTotals.overall || 0,
-          subjects: certTotals.subjects,
-          counts: certTotals.counts
-        },
-        profile: prof ? {
-          institution: prof.institution,
-          degree: prof.degree,
-          graduationYear: prof.graduationYear,
-          location: prof.location,
-          availability: prof.availability
-        } : null,
-        pipelineStage: status?.pipelineStage || 'new',
-        shortlisted: !!status?.shortlisted
-      };
-    });
-
-    res.json(result);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load students' });
-  }
-});
-
-// GET /api/recruiter/students/:id - detailed view for a single student
-router.get('/students/:id', async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!mongoose.isValidObjectId(id)) {
-      return res.status(400).json({ error: 'Invalid student id' });
+        pipeline: pipeline ? { stage: pipeline.stage, shortlisted: !!pipeline.shortlisted } : { stage: 'new', shortlisted: false }
+      });
     }
 
-    const user = await User.findById(id).select('name email role');
-    if (!user || user.role !== 'student') {
-      return res.status(404).json({ error: 'Student not found' });
-    }
-
-    const [profile, studentSkills, certs, coding, recruiterStatus] = await Promise.all([
-      StudentProfile.findOne({ userId: id }),
-      StudentSkill.find({ studentId: id }),
-      Certificate.find({ studentId: id }).sort({ date: 1 }),
-      StudentCodingStats.findOne({ studentId: id }),
-      RecruiterStudentStatus.findOne({ studentId: id })
-    ]);
-
-    const allSkillIds = Array.from(new Set(studentSkills.map(s => String(s.skillId))));
-    const skillsMeta = allSkillIds.length
-      ? await Skill.find({ _id: { $in: allSkillIds } }).select('name category')
-      : [];
-    const skillMetaById = new Map(skillsMeta.map(s => [String(s._id), s]));
-
-    const skills = studentSkills.map(s => {
-      const meta = skillMetaById.get(String(s.skillId));
-      return {
-        id: s._id,
-        skillId: s.skillId,
-        name: meta?.name || 'Skill',
-        category: meta?.category || '',
-        score: s.skillScore,
-        components: s.components
-      };
-    });
-
-    let avgSkill = 0;
-    if (skills.length) {
-      avgSkill = skills.reduce((sum, d) => sum + (d.score || 0), 0) / skills.length;
-    }
-    const skillsComponent = Math.min(100, avgSkill * 10);
-
-    const certTotals = certs.reduce((acc, c) => {
-      const overall = c.scores?.overall || 0;
-      const subjectScore = c.scores?.subjectScore || 0;
-      acc.overall += overall;
-      acc.subjects[c.subject] = (acc.subjects[c.subject] || 0) + subjectScore;
-      acc.counts[c.category] = (acc.counts[c.category] || 0) + 1;
-      acc.timeline.push({ date: c.date, score: overall + subjectScore });
-      return acc;
-    }, { overall: 0, subjects: {}, counts: {}, timeline: [] });
-
-    const certComponent = Math.min(100, certTotals.overall || 0);
-
-    const codingScore = coding?.overallScore || 0;
-    const codingComponent = Math.min(100, codingScore);
-
-    const score = Math.round(
-      0.4 * skillsComponent +
-      0.2 * certComponent +
-      0.4 * codingComponent
-    );
-
-    const response = {
-      id: user._id,
-      name: user.name,
-      email: user.email,
-      profile: profile ? {
-        institution: profile.institution,
-        degree: profile.degree,
-        graduationYear: profile.graduationYear,
-        location: profile.location,
-        availability: profile.availability
-      } : null,
-      score,
-      components: {
-        skills: skillsComponent,
-        certs: certComponent,
-        coding: codingComponent
-      },
-      pipelineStage: recruiterStatus?.pipelineStage || 'new',
-      shortlisted: !!recruiterStatus?.shortlisted,
-      skills,
-      certSummary: {
-        overall: certTotals.overall || 0,
-        subjects: certTotals.subjects,
-        counts: certTotals.counts,
-        timeline: certTotals.timeline
-      },
-      certificates: certs,
-      coding: coding ? {
-        overallScore: coding.overallScore,
-        topics: coding.topics,
-        streakDays: coding.streakDays,
-        history: coding.history
-      } : null
+    const sorters = {
+      score: (a, b) => b.rank - a.rank,
+      readiness: (a, b) => (b.readiness?.overall || 0) - (a.readiness?.overall || 0),
+      coding: (a, b) => b.coding.strength - a.coding.strength,
+      evidence: (a, b) => (b.counts?.certificates + b.counts?.projects) - (a.counts?.certificates + a.counts?.projects),
+      name: (a, b) => a.name.localeCompare(b.name),
+      graduation: (a, b) => (a.profile.graduationYear || 9999) - (b.profile.graduationYear || 9999)
     };
+    results.sort(sorters[sort] || sorters.score);
 
-    res.json(response);
+    const capped = results.slice(0, Math.min(200, Number(limit) || 60));
+
+    return res.json({
+      query: {
+        skill: skillSlug,
+        skillName: skillSlug ? skillMeta(skillSlug).name : null,
+        role: role || null,
+        roleLabel: role ? ROLE_PRESETS.find((p) => p.key === role)?.label : null,
+        min: minScore,
+        sort
+      },
+      total: results.length,
+      poolSize: records.length,
+      distribution: buildDistribution(results),
+      candidates: capped
+    });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load student detail' });
+    return next(err);
   }
 });
 
-// GET /api/recruiter/role-score/:studentId?roleKey=backend
-router.get('/role-score/:studentId', async (req, res) => {
+/** Score histogram so the recruiter can see how the shortlist thins out. */
+function buildDistribution(results) {
+  const buckets = [
+    { label: '9-10', min: 9, count: 0 },
+    { label: '8-9', min: 8, count: 0 },
+    { label: '7-8', min: 7, count: 0 },
+    { label: '6-7', min: 6, count: 0 },
+    { label: '4-6', min: 4, count: 0 },
+    { label: '0-4', min: 0, count: 0 }
+  ];
+  for (const result of results) {
+    const bucket = buckets.find((b) => result.rank >= b.min);
+    if (bucket) bucket.count += 1;
+  }
+  return buckets.reverse();
+}
+
+router.get('/overview', async (req, res, next) => {
   try {
-    const { studentId } = req.params;
-    const { roleKey = 'backend' } = req.query;
-    if (!mongoose.isValidObjectId(studentId)) {
-      return res.status(400).json({ error: 'Invalid student id' });
+    const [records, pipelineRows, offers] = await Promise.all([
+      allScoreRecords(),
+      col(COLLECTIONS.pipeline).find({ recruiterId: req.user.userId }),
+      col(COLLECTIONS.offers).find({ recruiterId: req.user.userId }, { sort: { createdAt: -1 } })
+    ]);
+
+    // Which skills the current talent pool is actually strong in.
+    const skillTally = new Map();
+    for (const record of records) {
+      for (const skill of record.skills || []) {
+        const entry = skillTally.get(skill.slug) || { slug: skill.slug, name: skill.name, accent: skill.accent, strong: 0, total: 0, sum: 0 };
+        entry.total += 1;
+        entry.sum += skill.score;
+        if (skill.score >= 7) entry.strong += 1;
+        skillTally.set(skill.slug, entry);
+      }
     }
 
-    const role = ROLE_CONFIG[roleKey] || ROLE_CONFIG.backend;
+    const topSkills = Array.from(skillTally.values())
+      .map((entry) => ({ ...entry, average: Math.round((entry.sum / entry.total) * 10) / 10 }))
+      .sort((a, b) => b.strong - a.strong || b.average - a.average)
+      .slice(0, 8);
 
-    const roleSkills = await Skill.find({ slug: { $in: role.skills } });
-    if (!roleSkills.length) {
-      return res.json({
-        role: { key: role.key, label: role.label },
-        readiness: 0,
-        bySkill: {},
-        missingSkills: role.skills
-      });
-    }
+    const stageCounts = Object.fromEntries(PIPELINE_STAGES.map((stage) => [stage, 0]));
+    for (const row of pipelineRows) stageCounts[row.stage] = (stageCounts[row.stage] || 0) + 1;
 
-    const skillIds = roleSkills.map(s => s._id);
-    const docs = await StudentSkill.find({ studentId, skillId: { $in: skillIds } });
+    const byStudent = new Map(records.map((r) => [r.studentId, r]));
+    const spotlight = records
+      .slice()
+      .sort((a, b) => (b.readiness?.overall || 0) - (a.readiness?.overall || 0))
+      .slice(0, 5)
+      .map((record) => ({
+        id: record.studentId,
+        name: record.name,
+        avatarColor: record.avatarColor,
+        readiness: record.readiness?.overall || 0,
+        headline: record.profile?.headline || record.bestRole?.label || 'Student',
+        topSkills: (record.skills || []).slice(0, 3).map(({ name, score, accent }) => ({ name, score, accent }))
+      }));
 
-    if (!docs.length) {
-      return res.json({
-        role: { key: role.key, label: role.label },
-        readiness: 0,
-        bySkill: {},
-        missingSkills: roleSkills.map(s => s.slug)
-      });
-    }
-
-    const skillById = new Map(roleSkills.map(s => [String(s._id), s]));
-
-    let total = 0;
-    const bySkill = {};
-    for (const d of docs) {
-      total += d.skillScore || 0;
-      const meta = skillById.get(String(d.skillId));
-      const name = meta?.name || 'Skill';
-      bySkill[name] = d.skillScore || 0;
-    }
-
-    const readiness = docs.length ? (total / docs.length) : 0;
-
-    const presentSlugs = new Set(docs.map(d => {
-      const meta = skillById.get(String(d.skillId));
-      return meta?.slug;
-    }).filter(Boolean));
-    const missingSkills = roleSkills
-      .map(s => s.slug)
-      .filter(slug => !presentSlugs.has(slug));
-
-    res.json({
-      role: { key: role.key, label: role.label },
-      readiness,
-      bySkill,
-      missingSkills
+    return res.json({
+      poolSize: records.length,
+      placementReady: records.filter((r) => (r.readiness?.overall || 0) >= 80).length,
+      averageReadiness: records.length
+        ? Math.round(records.reduce((sum, r) => sum + (r.readiness?.overall || 0), 0) / records.length)
+        : 0,
+      shortlisted: pipelineRows.filter((row) => row.shortlisted).length,
+      stageCounts,
+      topSkills,
+      spotlight,
+      offers: offers.slice(0, 8).map((offer) => ({
+        ...offer,
+        student: byStudent.get(offer.studentId)
+          ? { name: byStudent.get(offer.studentId).name, avatarColor: byStudent.get(offer.studentId).avatarColor }
+          : null
+      })),
+      roles: ROLE_PRESETS.map(({ key, label }) => ({ key, label }))
     });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Role score failed' });
+    return next(err);
+  }
+});
+
+router.get('/candidates/:id', async (req, res, next) => {
+  try {
+    const detail = await buildCandidateDetail(req.params.id, { recruiterId: req.user.userId });
+    if (!detail) return res.status(404).json({ error: 'Candidate not found' });
+    return res.json(detail);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+/** Side-by-side comparison of up to 4 candidates. */
+router.post('/compare', async (req, res, next) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 4) : [];
+    if (ids.length < 2) return res.status(400).json({ error: 'Pick at least two candidates to compare' });
+
+    const records = (await Promise.all(ids.map((id) => getScoreRecord(id)))).filter(Boolean);
+    const skillUnion = new Set();
+    records.forEach((record) => (record.skills || []).forEach((skill) => skillUnion.add(skill.slug)));
+
+    const rows = Array.from(skillUnion).map((slug) => ({
+      slug,
+      name: skillMeta(slug).name,
+      accent: skillMeta(slug).accent,
+      scores: records.map((record) => (record.skills || []).find((s) => s.slug === slug)?.score ?? 0)
+    })).sort((a, b) => Math.max(...b.scores) - Math.max(...a.scores));
+
+    return res.json({
+      candidates: records.map((record) => ({
+        id: record.studentId,
+        name: record.name,
+        avatarColor: record.avatarColor,
+        readiness: record.readiness,
+        counts: record.counts,
+        bestRole: record.bestRole
+      })),
+      rows
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+async function upsertPipeline(recruiterId, studentId, patch) {
+  return col(COLLECTIONS.pipeline).upsert(
+    { recruiterId, studentId },
+    { $set: touch(patch) },
+    stamp({ recruiterId, studentId, stage: 'new', shortlisted: false, notes: '' })
+  );
+}
+
+router.post('/candidates/:id/shortlist', async (req, res, next) => {
+  try {
+    const student = await col(COLLECTIONS.users).findOne({ _id: req.params.id, role: 'student' });
+    if (!student) return res.status(404).json({ error: 'Candidate not found' });
+
+    const shortlisted = req.body?.shortlisted !== false;
+    const row = await upsertPipeline(req.user.userId, student._id, {
+      shortlisted,
+      stage: shortlisted ? 'shortlisted' : 'new'
+    });
+
+    if (shortlisted) {
+      await notify(student._id, {
+        type: 'info',
+        title: 'A recruiter shortlisted you',
+        message: `${req.user.name}${req.user.company ? ` from ${req.user.company}` : ''} added you to their shortlist.`,
+        link: '/student'
+      });
+    }
+
+    return res.json(row);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.put('/candidates/:id/pipeline', async (req, res, next) => {
+  try {
+    const { stage, notes } = req.body || {};
+    if (stage && !PIPELINE_STAGES.includes(stage)) {
+      return res.status(400).json({ error: `Stage must be one of: ${PIPELINE_STAGES.join(', ')}` });
+    }
+
+    const student = await col(COLLECTIONS.users).findOne({ _id: req.params.id, role: 'student' });
+    if (!student) return res.status(404).json({ error: 'Candidate not found' });
+
+    const patch = {};
+    if (stage) patch.stage = stage;
+    if (notes !== undefined) patch.notes = String(notes).slice(0, 2000);
+    if (stage === 'shortlisted') patch.shortlisted = true;
+
+    const row = await upsertPipeline(req.user.userId, student._id, patch);
+
+    if (stage === 'interviewing' || stage === 'contacted') {
+      await notify(student._id, {
+        type: 'info',
+        title: stage === 'contacted' ? 'A recruiter wants to connect' : 'You moved to the interview stage',
+        message: `${req.user.name}${req.user.company ? ` · ${req.user.company}` : ''}`,
+        link: '/student'
+      });
+    }
+
+    return res.json(row);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+/** The hire action: records an offer, moves the pipeline, notifies the student. */
+router.post('/candidates/:id/hire', async (req, res, next) => {
+  try {
+    const student = await col(COLLECTIONS.users).findOne({ _id: req.params.id, role: 'student' });
+    if (!student) return res.status(404).json({ error: 'Candidate not found' });
+
+    const body = req.body || {};
+    const role = String(body.role || '').trim();
+    if (!role) return res.status(400).json({ error: 'The role you are hiring for is required' });
+
+    const existing = await col(COLLECTIONS.offers).findOne({
+      recruiterId: req.user.userId,
+      studentId: student._id,
+      status: 'pending'
+    });
+    if (existing) return res.status(409).json({ error: 'You already have a pending offer with this candidate' });
+
+    const recruiter = await col(COLLECTIONS.users).findOne({ _id: req.user.userId });
+
+    const offer = await col(COLLECTIONS.offers).insert(stamp({
+      recruiterId: req.user.userId,
+      recruiterName: recruiter?.name || req.user.name,
+      studentId: student._id,
+      studentName: student.name,
+      company: String(body.company || recruiter?.company || '').trim() || 'Company',
+      role,
+      employmentType: ['internship', 'full_time', 'contract'].includes(body.employmentType) ? body.employmentType : 'full_time',
+      location: String(body.location || '').trim(),
+      ctc: String(body.ctc || '').trim(),
+      startDate: body.startDate ? new Date(body.startDate).toISOString() : null,
+      message: String(body.message || '').trim().slice(0, 1500),
+      status: 'pending'
+    }));
+
+    await upsertPipeline(req.user.userId, student._id, { stage: 'offer', shortlisted: true });
+
+    await notify(student._id, {
+      type: 'success',
+      title: `You have an offer from ${offer.company}`,
+      message: `${offer.role}${offer.ctc ? ` · ${offer.ctc}` : ''}${offer.location ? ` · ${offer.location}` : ''}`,
+      link: '/student/offers'
+    });
+
+    return res.status(201).json(offer);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.get('/pipeline', async (req, res, next) => {
+  try {
+    const rows = await col(COLLECTIONS.pipeline).find({ recruiterId: req.user.userId }, { sort: { updatedAt: -1 } });
+    const records = await Promise.all(rows.map((row) => getScoreRecord(row.studentId)));
+
+    const candidates = rows.map((row, index) => {
+      const record = records[index];
+      if (!record) return null;
+      return {
+        id: row.studentId,
+        stage: row.stage,
+        shortlisted: !!row.shortlisted,
+        notes: row.notes || '',
+        updatedAt: row.updatedAt,
+        name: record.name,
+        email: record.email,
+        avatarColor: record.avatarColor,
+        readiness: record.readiness,
+        topSkills: (record.skills || []).slice(0, 4).map(({ name, score, accent }) => ({ name, score, accent })),
+        profile: record.profile || {}
+      };
+    }).filter(Boolean);
+
+    return res.json({
+      stages: PIPELINE_STAGES,
+      candidates,
+      byStage: Object.fromEntries(
+        PIPELINE_STAGES.map((stage) => [stage, candidates.filter((c) => c.stage === stage)])
+      )
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.get('/offers', async (req, res, next) => {
+  try {
+    return res.json(await col(COLLECTIONS.offers).find({ recruiterId: req.user.userId }, { sort: { createdAt: -1 } }));
+  } catch (err) {
+    return next(err);
   }
 });
 

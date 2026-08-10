@@ -1,67 +1,103 @@
 import express from 'express';
 import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
-import User from '../models/User.js';
-import { authMiddleware } from '../middleware/auth.js';
+import { col, COLLECTIONS, stamp } from '../db/index.js';
+import { signToken, requireAuth } from '../middleware/auth.js';
+import { recomputeStudent } from '../services/studentService.js';
 
 const router = express.Router();
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-key';
 
-router.post('/signup', async (req, res) => {
+const AVATAR_COLORS = ['#6366f1', '#8b5cf6', '#ec4899', '#06b6d4', '#10b981', '#f59e0b', '#ef4444', '#3b82f6'];
+
+const publicUser = (user) => ({
+  id: user._id,
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  avatarColor: user.avatarColor,
+  company: user.company || null,
+  title: user.title || null
+});
+
+router.post('/signup', async (req, res, next) => {
   try {
-    const { name, email, password, role } = req.body;
-    if (!name || !email || !password || !role) {
-      return res.status(400).json({ error: 'name, email, password, role are required' });
+    const { name, email, password, role, company, title } = req.body || {};
+
+    if (!name?.trim() || !email?.trim() || !password || !role) {
+      return res.status(400).json({ error: 'Name, email, password and role are all required' });
     }
     if (!['student', 'recruiter'].includes(role)) {
-      return res.status(400).json({ error: 'Invalid role' });
+      return res.status(400).json({ error: 'Role must be student or recruiter' });
     }
-    const existing = await User.findOne({ email });
-    if (existing) {
-      return res.status(409).json({ error: 'Email already registered' });
+    if (String(password).length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters' });
     }
-    const passwordHash = await bcrypt.hash(password, 10);
-    const user = await User.create({ name, email, passwordHash, role });
-    const token = jwt.sign({ userId: user._id, role: user.role, name: user.name, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
-    res.json({
-      token,
-      user: { id: user._id, name: user.name, email: user.email, role: user.role }
-    });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Enter a valid email address' });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    if (await col(COLLECTIONS.users).findOne({ email: normalizedEmail })) {
+      return res.status(409).json({ error: 'That email is already registered' });
+    }
+
+    const user = await col(COLLECTIONS.users).insert(stamp({
+      name: name.trim(),
+      email: normalizedEmail,
+      passwordHash: await bcrypt.hash(password, 10),
+      role,
+      company: role === 'recruiter' ? (company || '').trim() : null,
+      title: role === 'recruiter' ? (title || '').trim() : null,
+      avatarColor: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)]
+    }));
+
+    if (role === 'student') {
+      await col(COLLECTIONS.profiles).insert(stamp({
+        userId: user._id,
+        headline: '',
+        institution: '',
+        degree: '',
+        branch: '',
+        graduationYear: null,
+        location: '',
+        availability: 'full_time',
+        phone: '',
+        bio: '',
+        links: { github: '', linkedin: '', portfolio: '' }
+      }));
+      await recomputeStudent(user._id);
+    }
+
+    return res.status(201).json({ token: signToken(user), user: publicUser(user) });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Signup failed' });
+    return next(err);
   }
 });
 
-router.post('/login', async (req, res) => {
+router.post('/login', async (req, res, next) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
     if (!email || !password) {
-      return res.status(400).json({ error: 'email and password are required' });
+      return res.status(400).json({ error: 'Email and password are required' });
     }
-    const user = await User.findOne({ email });
-    if (!user) return res.status(401).json({ error: 'Invalid credentials' });
-    const ok = await bcrypt.compare(password, user.passwordHash);
-    if (!ok) return res.status(401).json({ error: 'Invalid credentials' });
-    const token = jwt.sign({ userId: user._id, role: user.role, name: user.name, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
-    res.json({
-      token,
-      user: { id: user._id, name: user.name, email: user.email, role: user.role }
-    });
+
+    const user = await col(COLLECTIONS.users).findOne({ email: String(email).trim().toLowerCase() });
+    if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+      return res.status(401).json({ error: 'Incorrect email or password' });
+    }
+
+    return res.json({ token: signToken(user), user: publicUser(user) });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Login failed' });
+    return next(err);
   }
 });
 
-router.get('/me', authMiddleware, async (req, res) => {
+router.get('/me', requireAuth, async (req, res, next) => {
   try {
-    const user = await User.findById(req.user.userId).select('name email role');
-    if (!user) return res.status(404).json({ error: 'User not found' });
-    res.json({ id: user._id, name: user.name, email: user.email, role: user.role });
+    const user = await col(COLLECTIONS.users).findOne({ _id: req.user.userId });
+    if (!user) return res.status(404).json({ error: 'Account no longer exists' });
+    return res.json({ user: publicUser(user) });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load user' });
+    return next(err);
   }
 });
 

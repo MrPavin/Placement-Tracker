@@ -1,11 +1,21 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Placement Progress Tracker</title>
+    <meta name="description" content="Placement Tracker - evidence-scored student skill profiles and a category-based hiring portal for recruiters." />
+    <title>Placement Tracker</title>
+    <script>
+      // Applied before first paint so there is no theme flash.
+      try {
+        const stored = localStorage.getItem('pt-theme');
+        const theme = stored || 'dark';
+        document.documentElement.classList.toggle('dark', theme === 'dark');
+        document.documentElement.dataset.theme = theme;
+      } catch (e) { /* storage blocked - keep the default dark theme */ }
+    </script>
   </head>
-  <body class="bg-white text-black">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

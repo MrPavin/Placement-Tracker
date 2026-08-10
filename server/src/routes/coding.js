@@ -1,127 +1,166 @@
 import express from 'express';
-import mongoose from 'mongoose';
-import StudentCodingStats from '../models/StudentCodingStats.js';
+import { col, COLLECTIONS, stamp, touch } from '../db/index.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import { PLATFORMS, PLATFORM_BY_KEY, fetchPlatformStats } from '../services/codingFetchers.js';
+import { recomputeStudent } from '../services/studentService.js';
+import { platformStrength } from '../services/scoring.js';
+import { SKILL_BY_SLUG } from '../services/skillCatalog.js';
 
 const router = express.Router();
+router.use(requireAuth, requireRole('student'));
 
-const DEFAULT_TOPICS = { arrays: 80, trees: 65, dp: 60, graphs: 70 };
-const DEFAULT_HISTORY = [
-  { label: 'Jan', score: 60 },
-  { label: 'Feb', score: 62 },
-  { label: 'Mar', score: 65 },
-  { label: 'Apr', score: 70 },
-  { label: 'May', score: 72 },
-  { label: 'Jun', score: 75 },
-  { label: 'Jul', score: 78 }
-];
+const numeric = (value, max = 100000) => {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(max, Math.round(n));
+};
 
-function toResponse(doc) {
-  if (!doc) {
-    return {
-      score: 72,
-      topics: DEFAULT_TOPICS,
-      streakDays: 21,
-      history: DEFAULT_HISTORY
-    };
-  }
+function cleanStats(raw = {}) {
   return {
-    score: doc.overallScore ?? 0,
-    topics: {
-      arrays: doc.topics?.arrays ?? 0,
-      trees: doc.topics?.trees ?? 0,
-      dp: doc.topics?.dp ?? 0,
-      graphs: doc.topics?.graphs ?? 0
-    },
-    streakDays: doc.streakDays ?? 0,
-    history: (doc.history || []).map(h => ({ label: h.label, score: h.score }))
+    solved: numeric(raw.solved),
+    easy: numeric(raw.easy),
+    medium: numeric(raw.medium),
+    hard: numeric(raw.hard),
+    rating: numeric(raw.rating, 4000),
+    contests: numeric(raw.contests, 2000),
+    streak: numeric(raw.streak, 3650)
   };
 }
 
-// GET /api/coding?studentId=...
-router.get('/', async (req, res) => {
+/** Languages are stored as catalog slugs so scoring can attribute them. */
+function cleanLanguages(raw) {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(',');
+  return Array.from(new Set(
+    list.map((item) => String(item).trim().toLowerCase()).filter((slug) => SKILL_BY_SLUG.has(slug))
+  )).slice(0, 6);
+}
+
+router.get('/platforms', (_req, res) => {
+  res.json(PLATFORMS.map(({ key, label, live }) => ({ key, label, liveFetch: live })));
+});
+
+router.get('/', async (req, res, next) => {
   try {
-    const { studentId } = req.query;
-    if (!studentId || !mongoose.isValidObjectId(studentId)) {
-      return res.json(toResponse(null));
-    }
-    const doc = await StudentCodingStats.findOne({ studentId });
-    return res.json(toResponse(doc));
+    const profiles = await col(COLLECTIONS.codingProfiles).find({ studentId: req.user.userId });
+    return res.json(profiles.map((p) => ({ ...p, strength: Math.round(platformStrength(p.stats) * 10) / 10 })));
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load coding stats' });
+    return next(err);
   }
 });
 
-// PUT /api/coding
-// Simple manual integration for platform stats (LeetCode / Codeforces etc.)
-router.put('/', async (req, res) => {
+router.post('/', async (req, res, next) => {
   try {
-    const { studentId, leetCodeProblems, leetCodeRating, codeforcesRating, contestsAttended, history: rawHistory } = req.body || {};
-    if (!studentId || !mongoose.isValidObjectId(studentId)) {
-      return res.status(400).json({ error: 'Valid studentId is required' });
+    const body = req.body || {};
+    const platform = String(body.platform || '').toLowerCase();
+    const handle = String(body.handle || '').trim();
+
+    if (!PLATFORM_BY_KEY.has(platform)) {
+      return res.status(400).json({ error: 'Pick one of the supported platforms' });
+    }
+    if (!handle) return res.status(400).json({ error: 'Your username on the platform is required' });
+
+    const duplicate = await col(COLLECTIONS.codingProfiles).findOne({ studentId: req.user.userId, platform });
+    if (duplicate) {
+      return res.status(409).json({ error: `You already linked a ${PLATFORM_BY_KEY.get(platform).label} profile` });
     }
 
-    const lcProblems = Number(leetCodeProblems) || 0;
-    const lcRating = Number(leetCodeRating) || 0;
-    const cfRating = Number(codeforcesRating) || 0;
-    const contests = Number(contestsAttended) || 0;
+    const manualStats = cleanStats(body.stats);
+    let stats = manualStats;
+    let sync = { status: 'skipped' };
 
-    const problemsComponent = Math.min(40, Math.max(0, (lcProblems / 300) * 40));
-    const lcComponent = lcRating
-      ? Math.min(30, Math.max(0, ((lcRating - 1200) / 800) * 30))
-      : 0;
-    const cfComponent = cfRating
-      ? Math.min(30, Math.max(0, ((cfRating - 1000) / 800) * 30))
-      : 0;
-    const contestsBoost = Math.min(10, Math.max(0, contests * 2));
-
-    let overall = Math.round(problemsComponent + lcComponent + cfComponent + contestsBoost);
-
-    let history = null;
-    if (Array.isArray(rawHistory)) {
-      history = rawHistory
-        .slice(0, 24)
-        .map(h => ({
-          label: String(h.label || '').slice(0, 20) || 'P',
-          score: Math.min(100, Math.max(0, Number(h.score) || 0))
-        }));
+    if (body.autoSync !== false) {
+      sync = await fetchPlatformStats(platform, handle);
+      if (sync.status === 'ok') stats = { ...manualStats, ...cleanStats({ ...manualStats, ...sync.stats }) };
     }
 
-    if (overall === 0 && history && history.length) {
-      const avg = history.reduce((sum, h) => sum + (h.score || 0), 0) / history.length;
-      overall = Math.round(avg);
+    const profile = await col(COLLECTIONS.codingProfiles).insert(stamp({
+      studentId: req.user.userId,
+      platform,
+      handle,
+      url: String(body.url || '').trim() || PLATFORM_BY_KEY.get(platform).profileUrl(handle),
+      languages: cleanLanguages(body.languages),
+      stats,
+      lastSyncedAt: sync.status === 'ok' ? new Date().toISOString() : null,
+      syncStatus: sync.status,
+      syncMessage: sync.message || null
+    }));
+
+    await recomputeStudent(req.user.userId);
+    return res.status(201).json({
+      ...profile,
+      strength: Math.round(platformStrength(profile.stats) * 10) / 10,
+      sync
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.put('/:id', async (req, res, next) => {
+  try {
+    const existing = await col(COLLECTIONS.codingProfiles).findOne({
+      _id: req.params.id,
+      studentId: req.user.userId
+    });
+    if (!existing) return res.status(404).json({ error: 'Coding profile not found' });
+
+    const body = req.body || {};
+    const patch = {};
+    if (body.handle !== undefined) patch.handle = String(body.handle).trim();
+    if (body.url !== undefined) patch.url = String(body.url).trim();
+    if (body.languages !== undefined) patch.languages = cleanLanguages(body.languages);
+    if (body.stats !== undefined) patch.stats = cleanStats({ ...existing.stats, ...body.stats });
+
+    const updated = await col(COLLECTIONS.codingProfiles).update({ _id: existing._id }, { $set: touch(patch) });
+    await recomputeStudent(req.user.userId);
+    return res.json({ ...updated, strength: Math.round(platformStrength(updated.stats) * 10) / 10 });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+/** Pulls fresh numbers from the platform, keeping manual values as fallback. */
+router.post('/:id/sync', async (req, res, next) => {
+  try {
+    const existing = await col(COLLECTIONS.codingProfiles).findOne({
+      _id: req.params.id,
+      studentId: req.user.userId
+    });
+    if (!existing) return res.status(404).json({ error: 'Coding profile not found' });
+
+    const sync = await fetchPlatformStats(existing.platform, existing.handle);
+    if (sync.status !== 'ok') {
+      await col(COLLECTIONS.codingProfiles).update(
+        { _id: existing._id },
+        { $set: touch({ syncStatus: sync.status, syncMessage: sync.message || null }) }
+      );
+      return res.status(200).json({ ...existing, sync, strength: Math.round(platformStrength(existing.stats) * 10) / 10 });
     }
 
-    overall = Math.min(100, Math.max(0, overall));
-
-    const topics = {
-      arrays: overall,
-      trees: Math.round(overall * 0.9),
-      dp: Math.round(overall * 0.85),
-      graphs: Math.round(overall * 0.9)
-    };
-
-    const streakDays = Math.min(365, Math.max(0, lcProblems));
-
-    const update = {
-      overallScore: overall,
-      topics,
-      streakDays
-    };
-    if (history && history.length) {
-      update.history = history;
-    }
-
-    const doc = await StudentCodingStats.findOneAndUpdate(
-      { studentId },
-      { $set: update },
-      { new: true, upsert: true, setDefaultsOnInsert: true }
+    const stats = cleanStats({ ...existing.stats, ...sync.stats });
+    const updated = await col(COLLECTIONS.codingProfiles).update(
+      { _id: existing._id },
+      { $set: touch({ stats, lastSyncedAt: new Date().toISOString(), syncStatus: 'ok', syncMessage: null }) }
     );
 
-    return res.json(toResponse(doc));
+    await recomputeStudent(req.user.userId);
+    return res.json({ ...updated, sync, strength: Math.round(platformStrength(updated.stats) * 10) / 10 });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to update coding stats' });
+    return next(err);
+  }
+});
+
+router.delete('/:id', async (req, res, next) => {
+  try {
+    const removed = await col(COLLECTIONS.codingProfiles).remove({
+      _id: req.params.id,
+      studentId: req.user.userId
+    });
+    if (!removed) return res.status(404).json({ error: 'Coding profile not found' });
+    await recomputeStudent(req.user.userId);
+    return res.json({ ok: true });
+  } catch (err) {
+    return next(err);
   }
 });
 

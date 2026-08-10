@@ -1,126 +1,92 @@
 import express from 'express';
-import mongoose from 'mongoose';
-import Project from '../models/Project.js';
+import { col, COLLECTIONS, stamp, touch } from '../db/index.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import { recomputeStudent } from '../services/studentService.js';
+import { detectSkills } from '../services/skillCatalog.js';
 
 const router = express.Router();
+router.use(requireAuth, requireRole('student'));
 
-function clamp01(x) {
-  return Math.min(1, Math.max(0, x));
+const toList = (raw, limit = 12) => {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(',');
+  return list.map((item) => String(item).trim()).filter(Boolean).slice(0, limit);
+};
+
+function shape(body, existing = {}) {
+  const project = {
+    name: body.name !== undefined ? String(body.name).trim() : existing.name,
+    description: body.description !== undefined ? String(body.description).trim().slice(0, 2000) : existing.description,
+    role: body.role !== undefined ? String(body.role).trim() : existing.role,
+    stack: body.stack !== undefined ? toList(body.stack) : existing.stack || [],
+    highlights: body.highlights !== undefined ? toList(body.highlights, 6) : existing.highlights || [],
+    repo: body.repo !== undefined ? String(body.repo).trim() : existing.repo || '',
+    demo: body.demo !== undefined ? String(body.demo).trim() : existing.demo || '',
+    teamSize: body.teamSize !== undefined ? Math.max(1, Number(body.teamSize) || 1) : existing.teamSize || 1
+  };
+  // Show the student exactly which skills this project will feed.
+  project.detectedSkills = detectSkills(project.name, project.description, project.stack, project.highlights)
+    .map((hit) => hit.slug);
+  return project;
 }
 
-function analyzeProject({ name, stack, role, repo, description }) {
-  const text = `${name || ''} ${description || ''}`.toLowerCase();
-  const stackArr = Array.isArray(stack)
-    ? stack
-    : typeof stack === 'string'
-      ? stack.split(',').map(s => s.trim()).filter(Boolean)
-      : [];
-
-  const hasBackend = /node|express|spring|django|flask|fastapi|api/.test(text) || stackArr.some(s => /node|api|backend/i.test(s));
-  const hasFrontend = /react|vue|angular|tailwind|next/.test(text) || stackArr.some(s => /react|frontend|ui/i.test(s));
-  const hasData = /mongo|postgres|mysql|redis|prisma|typeorm|mongoose|sql/.test(text) || stackArr.some(s => /mongo|sql|db|database/i.test(s));
-  const hasDevops = /docker|kubernetes|ci\//.test(text) || stackArr.some(s => /docker|k8s|devops/i.test(s));
-
-  const techBreadth = (hasBackend + hasFrontend + hasData + hasDevops);
-  const descLen = (description || '').split(/\s+/).filter(Boolean).length;
-
-  let complexity = 40 * clamp01(descLen / 80) + 15 * techBreadth;
-
-  let authenticity = 50;
-  if (/todo|clone|portfolio|sample|tutorial/.test(text)) authenticity -= 20;
-  if (/placement|recruit|resume|interview|job/.test(text)) authenticity += 10;
-  if (/pipeline|automation|dashboard|analytics/.test(text)) authenticity += 10;
-
-  const impactSignals = [
-    /deployed|production|users|clients|internship/.test(text),
-    /revenue|conversion|kpi|metric/.test(text),
-    /team|collaborat|contrib/.test(text)
-  ].filter(Boolean).length;
-
-  let impact = 35 * clamp01(descLen / 60) + 20 * impactSignals;
-
-  const norm = v => Math.round(Math.min(100, Math.max(0, v)));
-  complexity = norm(complexity);
-  authenticity = norm(authenticity);
-  impact = norm(impact);
-
-  const suggestions = [];
-
-  if (descLen < 60) {
-    suggestions.push({ text: 'Add a richer problem statement and describe key features in 3-4 sentences.' });
-  }
-  if (!hasData) {
-    suggestions.push({ text: 'Consider adding a database or data layer (e.g., tracking user actions or analytics) to increase depth.' });
-  }
-  if (!hasDevops) {
-    suggestions.push({ text: 'Add deployment / DevOps aspects (Docker, CI/CD, monitoring) to make the project feel production-ready.' });
-  }
-  if (/todo|clone|portfolio|sample|tutorial/.test(text)) {
-    suggestions.push({ text: 'Differentiate from typical clones by adding 1-2 unique features or a real-world use case.' });
-  }
-  if (impactSignals === 0) {
-    suggestions.push({ text: 'Mention concrete impact: number of users, performance improvements, or business value.' });
-  }
-  if (!repo) {
-    suggestions.push({ text: 'Add a public repo URL with a clear README, screenshots, and setup instructions.' });
-  }
-
-  if (!suggestions.length) {
-    suggestions.push({ text: 'Consider adding a short section in the README titled "What I learned" to highlight your takeaways.' });
-  }
-
-  return { complexity, authenticity, impact, suggestions };
-}
-
-// GET /api/projects/student/:studentId
-router.get('/student/:studentId', async (req, res) => {
+router.get('/', async (req, res, next) => {
   try {
-    const { studentId } = req.params;
-    if (!mongoose.isValidObjectId(studentId)) {
-      return res.json([]);
-    }
-    const docs = await Project.find({ studentId }).sort({ createdAt: -1 });
-    res.json(docs);
+    return res.json(await col(COLLECTIONS.projects).find(
+      { studentId: req.user.userId },
+      { sort: { createdAt: -1 } }
+    ));
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load projects' });
+    return next(err);
   }
 });
 
-// POST /api/projects/analyze
-router.post('/analyze', async (req, res) => {
+router.post('/', async (req, res, next) => {
   try {
-    const { studentId, name, role, stack, repo, description } = req.body || {};
-    if (!studentId || !mongoose.isValidObjectId(studentId)) {
-      return res.status(400).json({ error: 'Valid studentId is required' });
+    const body = req.body || {};
+    if (!String(body.name || '').trim()) {
+      return res.status(400).json({ error: 'A project name is required' });
     }
-    if (!name) {
-      return res.status(400).json({ error: 'Project name is required' });
-    }
-
-    const analysis = analyzeProject({ name, role, stack, repo, description });
-
-    const doc = await Project.create({
-      studentId,
-      name,
-      role: role || '',
-      stack: Array.isArray(stack)
-        ? stack
-        : typeof stack === 'string'
-          ? stack.split(',').map(s => s.trim()).filter(Boolean)
-          : [],
-      repo: repo || '',
-      description: description || '',
-      complexity: analysis.complexity,
-      authenticity: analysis.authenticity,
-      impact: analysis.impact,
-      suggestions: analysis.suggestions
-    });
-
-    res.json(doc);
+    const project = await col(COLLECTIONS.projects).insert(stamp({
+      studentId: req.user.userId,
+      ...shape(body)
+    }));
+    await recomputeStudent(req.user.userId);
+    return res.status(201).json(project);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to analyze project' });
+    return next(err);
+  }
+});
+
+router.put('/:id', async (req, res, next) => {
+  try {
+    const existing = await col(COLLECTIONS.projects).findOne({
+      _id: req.params.id,
+      studentId: req.user.userId
+    });
+    if (!existing) return res.status(404).json({ error: 'Project not found' });
+
+    const updated = await col(COLLECTIONS.projects).update(
+      { _id: existing._id },
+      { $set: touch(shape(req.body || {}, existing)) }
+    );
+    await recomputeStudent(req.user.userId);
+    return res.json(updated);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.delete('/:id', async (req, res, next) => {
+  try {
+    const removed = await col(COLLECTIONS.projects).remove({
+      _id: req.params.id,
+      studentId: req.user.userId
+    });
+    if (!removed) return res.status(404).json({ error: 'Project not found' });
+    await recomputeStudent(req.user.userId);
+    return res.json({ ok: true });
+  } catch (err) {
+    return next(err);
   }
 });
 
