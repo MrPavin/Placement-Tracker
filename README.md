@@ -173,6 +173,29 @@ file is missing.
 | `npm run dev:server` / `dev:client` | One at a time |
 | `npm run seed` | Wipe and reload the demo dataset |
 | `npm run build` | Production build of the client |
+| `npm test` | Skill-detection tests (22 cases, no server needed) |
+| `npm run test:api` | Full API lifecycle tests (85 cases, needs the server running) |
+
+### Tests
+
+```bash
+npm test
+```
+
+`server/test/detection.test.mjs` guards the alias matching that maps free text to
+skills — half the cases are false positives that shipped at some point (a Java "REST API"
+project being credited to Node.js, `CSE` matching the C language, `HTML` matching ML).
+
+```bash
+npm run test:api
+```
+
+`server/test/api.test.mjs` walks the whole lifecycle against a running server: signup,
+role isolation, profile, self-assessment, coding profiles, projects, certificate upload,
+recruiter search and every filter, comparison, shortlisting, hiring, offer responses,
+notifications, ownership isolation and deletion. It also asserts the scoring rules — that
+an unevidenced claim caps at 4/10, rises once evidence exists, and falls back when the
+evidence is deleted. Run `npm run seed` afterwards to reset the demo data.
 
 ---
 

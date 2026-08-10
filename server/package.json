@@ -7,7 +7,9 @@
   "scripts": {
     "dev": "node --watch src/index.js",
     "start": "node src/index.js",
-    "seed": "node src/db/seed.js"
+    "seed": "node src/db/seed.js",
+    "test": "node test/detection.test.mjs",
+    "test:api": "node test/api.test.mjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

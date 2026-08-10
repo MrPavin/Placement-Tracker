@@ -42,12 +42,15 @@ export const SKILLS = [
   // --- Web & mobile --------------------------------------------------------
   { slug: 'react', name: 'React', category: 'web', accent: '#61dafb',
     aliases: ['react', 'react.js', 'reactjs', 'next.js', 'nextjs', 'redux', 'react native'] },
+  // Deliberately no bare 'node' or 'rest api': both are language-agnostic and
+  // were mis-attributing Java/Python work (and DSA "linked list node") to Node.
   { slug: 'nodejs', name: 'Node.js', category: 'web', accent: '#68a063',
-    aliases: ['node', 'node.js', 'nodejs', 'express', 'express.js', 'nestjs', 'rest api'] },
+    aliases: ['node.js', 'nodejs', 'node js', 'express.js', 'expressjs', 'nestjs', 'npm'] },
   { slug: 'frontend', name: 'Frontend Engineering', category: 'web', accent: '#f472b6',
     aliases: ['frontend', 'front-end', 'html', 'css', 'tailwind', 'bootstrap', 'sass', 'responsive design', 'vue', 'angular', 'svelte'] },
   { slug: 'backend', name: 'Backend Engineering', category: 'web', accent: '#34d399',
-    aliases: ['backend', 'back-end', 'microservices', 'api development', 'graphql', 'server side'] },
+    aliases: ['backend', 'back-end', 'microservices', 'api development', 'rest api', 'restful',
+      'graphql', 'server side', 'message queue', 'kafka'] },
   { slug: 'mobile', name: 'Mobile Development', category: 'web', accent: '#38bdf8',
     aliases: ['android', 'ios', 'flutter', 'swift', 'jetpack compose', 'mobile app'] },
 
