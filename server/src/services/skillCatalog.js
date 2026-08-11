@@ -55,7 +55,9 @@ export const SKILLS = [
     aliases: ['android', 'ios', 'flutter', 'swift', 'jetpack compose', 'mobile app'] },
 
   // --- Data & AI -----------------------------------------------------------
-  { slug: 'sql', name: 'SQL & Databases', category: 'data', accent: '#e8a33d',
+  // codingLanguage because judges (LeetCode in particular) have real SQL
+  // problem sets, so solves in SQL are direct evidence for this skill.
+  { slug: 'sql', name: 'SQL & Databases', category: 'data', accent: '#e8a33d', codingLanguage: true,
     aliases: ['sql', 'mysql', 'postgres', 'postgresql', 'oracle db', 'plsql', 'rdbms', 'database management'] },
   { slug: 'mongodb', name: 'MongoDB / NoSQL', category: 'data', accent: '#4db33d',
     aliases: ['mongodb', 'mongo', 'nosql', 'mongoose', 'atlas', 'cassandra', 'redis', 'dynamodb'] },

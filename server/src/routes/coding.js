@@ -2,8 +2,8 @@ import express from 'express';
 import { col, COLLECTIONS, stamp, touch } from '../db/index.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { PLATFORMS, PLATFORM_BY_KEY, fetchPlatformStats } from '../services/codingFetchers.js';
-import { recomputeStudent } from '../services/studentService.js';
-import { platformStrength } from '../services/scoring.js';
+import { recomputeAllStudents } from '../services/studentService.js';
+import { analyzeProfile, absoluteCodingScore } from '../services/codingAnalyzer.js';
 import { SKILL_BY_SLUG } from '../services/skillCatalog.js';
 
 const router = express.Router();
@@ -39,10 +39,25 @@ router.get('/platforms', (_req, res) => {
   res.json(PLATFORMS.map(({ key, label, live }) => ({ key, label, liveFetch: live })));
 });
 
+/** Adds the analysis (problem points, detected languages) to a stored profile. */
+function decorate(profile) {
+  const analysis = analyzeProfile(profile);
+  return {
+    ...profile,
+    solvedCount: analysis.solvedCount,
+    problemPoints: analysis.volumePoints,
+    strength: absoluteCodingScore(analysis.volumePoints),
+    exact: analysis.exact,
+    hardestProblems: analysis.hardestProblems,
+    detectedLanguages: (profile.detail?.languages || []).slice(0, 8),
+    detectedTopics: (profile.detail?.topics || []).slice(0, 8)
+  };
+}
+
 router.get('/', async (req, res, next) => {
   try {
     const profiles = await col(COLLECTIONS.codingProfiles).find({ studentId: req.user.userId });
-    return res.json(profiles.map((p) => ({ ...p, strength: Math.round(platformStrength(p.stats) * 10) / 10 })));
+    return res.json(profiles.map(decorate));
   } catch (err) {
     return next(err);
   }
@@ -67,10 +82,14 @@ router.post('/', async (req, res, next) => {
     const manualStats = cleanStats(body.stats);
     let stats = manualStats;
     let sync = { status: 'skipped' };
+    let detail = null;
 
     if (body.autoSync !== false) {
       sync = await fetchPlatformStats(platform, handle);
-      if (sync.status === 'ok') stats = { ...manualStats, ...cleanStats({ ...manualStats, ...sync.stats }) };
+      if (sync.status === 'ok') {
+        stats = cleanStats({ ...manualStats, ...sync.stats });
+        detail = sync.detail;
+      }
     }
 
     const profile = await col(COLLECTIONS.codingProfiles).insert(stamp({
@@ -78,19 +97,18 @@ router.post('/', async (req, res, next) => {
       platform,
       handle,
       url: String(body.url || '').trim() || PLATFORM_BY_KEY.get(platform).profileUrl(handle),
+      // Manual languages are only a fallback - a successful fetch detects them.
       languages: cleanLanguages(body.languages),
       stats,
+      detail,
       lastSyncedAt: sync.status === 'ok' ? new Date().toISOString() : null,
       syncStatus: sync.status,
       syncMessage: sync.message || null
     }));
 
-    await recomputeStudent(req.user.userId);
-    return res.status(201).json({
-      ...profile,
-      strength: Math.round(platformStrength(profile.stats) * 10) / 10,
-      sync
-    });
+    // One student's new problems move everyone's standing in the batch.
+    await recomputeAllStudents();
+    return res.status(201).json({ ...decorate(profile), sync });
   } catch (err) {
     return next(err);
   }
@@ -112,8 +130,8 @@ router.put('/:id', async (req, res, next) => {
     if (body.stats !== undefined) patch.stats = cleanStats({ ...existing.stats, ...body.stats });
 
     const updated = await col(COLLECTIONS.codingProfiles).update({ _id: existing._id }, { $set: touch(patch) });
-    await recomputeStudent(req.user.userId);
-    return res.json({ ...updated, strength: Math.round(platformStrength(updated.stats) * 10) / 10 });
+    await recomputeAllStudents();
+    return res.json(decorate(updated));
   } catch (err) {
     return next(err);
   }
@@ -130,21 +148,29 @@ router.post('/:id/sync', async (req, res, next) => {
 
     const sync = await fetchPlatformStats(existing.platform, existing.handle);
     if (sync.status !== 'ok') {
-      await col(COLLECTIONS.codingProfiles).update(
+      const kept = await col(COLLECTIONS.codingProfiles).update(
         { _id: existing._id },
         { $set: touch({ syncStatus: sync.status, syncMessage: sync.message || null }) }
       );
-      return res.status(200).json({ ...existing, sync, strength: Math.round(platformStrength(existing.stats) * 10) / 10 });
+      return res.status(200).json({ ...decorate(kept || existing), sync });
     }
 
     const stats = cleanStats({ ...existing.stats, ...sync.stats });
     const updated = await col(COLLECTIONS.codingProfiles).update(
       { _id: existing._id },
-      { $set: touch({ stats, lastSyncedAt: new Date().toISOString(), syncStatus: 'ok', syncMessage: null }) }
+      {
+        $set: touch({
+          stats,
+          detail: sync.detail,
+          lastSyncedAt: new Date().toISOString(),
+          syncStatus: 'ok',
+          syncMessage: null
+        })
+      }
     );
 
-    await recomputeStudent(req.user.userId);
-    return res.json({ ...updated, sync, strength: Math.round(platformStrength(updated.stats) * 10) / 10 });
+    await recomputeAllStudents();
+    return res.json({ ...decorate(updated), sync });
   } catch (err) {
     return next(err);
   }
@@ -157,7 +183,7 @@ router.delete('/:id', async (req, res, next) => {
       studentId: req.user.userId
     });
     if (!removed) return res.status(404).json({ error: 'Coding profile not found' });
-    await recomputeStudent(req.user.userId);
+    await recomputeAllStudents();
     return res.json({ ok: true });
   } catch (err) {
     return next(err);

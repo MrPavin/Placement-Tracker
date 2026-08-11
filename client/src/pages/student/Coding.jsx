@@ -6,6 +6,7 @@ import {
   EmptyState, LoadingBlock, ConfirmDialog, Section
 } from '../../components/ui.jsx';
 import { ChartTooltip } from './Dashboard.jsx';
+import CodingStanding, { LanguageBreakdown, HardestProblems } from '../../components/CodingStanding.jsx';
 import { api } from '../../lib/api.js';
 import { useCatalog } from '../../lib/catalog.jsx';
 import { useToast } from '../../lib/toast.jsx';
@@ -29,12 +30,15 @@ const emptyForm = () => ({
 export default function StudentCoding() {
   const toast = useToast();
   const [profiles, setProfiles] = useState(null);
+  const [coding, setCoding] = useState(null);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [deleting, setDeleting] = useState(null);
   const [syncing, setSyncing] = useState(null);
 
-  const load = () => api.get('/coding').then(setProfiles).catch((err) => toast.error(err.message));
+  const load = () => Promise.all([api.get('/coding'), api.get('/student/overview')])
+    .then(([list, overview]) => { setProfiles(list); setCoding(overview.coding); })
+    .catch((err) => toast.error(err.message));
   useEffect(() => { load(); }, []);
 
   const sync = async (profile) => {
@@ -68,7 +72,7 @@ export default function StudentCoding() {
     <>
       <PageHeader
         title="Coding Profiles"
-        subtitle="Judge activity is the strongest evidence for DSA and the languages you practise in."
+        subtitle="Link a profile and every solved problem is scored automatically — by difficulty, by language, and against your batch."
         icon="code"
       >
         <button className="btn-primary btn-sm" onClick={() => { setEditing(null); setOpen(true); }}>
@@ -85,7 +89,23 @@ export default function StudentCoding() {
         />
       ) : (
         <div className="space-y-5">
-          <Section title="Practice strength by platform" subtitle="Derived from volume, difficulty mix, contest rating and streak.">
+          <Section
+            title="Where you stand"
+            subtitle="Your coding score is your position in the batch — the average student scores 5/10."
+          >
+            <CodingStanding coding={coding} />
+          </Section>
+
+          {coding?.languageBreakdown?.length > 0 && (
+            <Section
+              title="Languages"
+              subtitle="Worked out from the languages you actually solved in — you never typed these."
+            >
+              <LanguageBreakdown breakdown={coding.languageBreakdown} title={null} />
+            </Section>
+          )}
+
+          <Section title="Practice strength by platform" subtitle="Each platform priced on the same difficulty-weighted scale.">
             <Card className="p-5">
               <div className="h-52">
                 <ResponsiveContainer width="100%" height="100%">
@@ -169,12 +189,12 @@ function PlatformCard({ profile, onSync, onEdit, onDelete, syncing }) {
       </div>
 
       <div className="my-4">
-        <SkillMeter name="Practice strength" score={profile.strength} />
+        <SkillMeter name={`Problem points: ${profile.problemPoints ?? 0}`} score={profile.strength} />
       </div>
 
       <div className="grid grid-cols-4 gap-2 text-center">
         {[
-          { label: 'Solved', value: stats.solved },
+          { label: 'Solved', value: profile.solvedCount || stats.solved || 0 },
           { label: 'Medium', value: stats.medium },
           { label: 'Hard', value: stats.hard },
           { label: 'Rating', value: stats.rating || '—' }
@@ -186,7 +206,26 @@ function PlatformCard({ profile, onSync, onEdit, onDelete, syncing }) {
         ))}
       </div>
 
-      {profile.languages?.length > 0 && (
+      {/* Languages the platform reported, with the counts it gave us. */}
+      {profile.detectedLanguages?.length > 0 ? (
+        <div className="mt-3.5">
+          <p className="mb-1.5 flex items-center gap-1.5 text-[11px] text-faint">
+            <Icon name="spark" className="h-3 w-3 text-brand" />
+            {profile.lastSyncedAt ? 'Detected from the platform' : 'Language split'}
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {profile.detectedLanguages.map((language) => (
+              <span
+                key={language.name}
+                className="rounded-full border border-[rgb(var(--line)/0.14)] px-2 py-0.5 text-[10px] font-semibold text-muted"
+              >
+                {language.name}
+                <span className="ml-1 font-mono text-faint">{language.solved}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : profile.languages?.length > 0 && (
         <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
           <span className="text-[11px] text-faint">Solves in:</span>
           {profile.languages.map((slug) => {
@@ -207,10 +246,17 @@ function PlatformCard({ profile, onSync, onEdit, onDelete, syncing }) {
         </div>
       )}
 
-      <p className="mt-3 text-[11px] text-faint">
+      <HardestProblems problems={profile.hardestProblems} />
+
+      <p className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px] text-faint">
+        {profile.exact && (
+          <span className="rounded-full bg-success/15 px-1.5 py-0.5 font-semibold text-success">
+            scored problem by problem
+          </span>
+        )}
         {profile.lastSyncedAt
           ? <>Synced {relativeTime(profile.lastSyncedAt)}</>
-          : profile.syncMessage || 'Entered manually'}
+          : <>Not synced yet{profile.syncMessage ? ` — ${profile.syncMessage}` : ''}</>}
       </p>
     </Card>
   );

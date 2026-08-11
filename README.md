@@ -42,7 +42,7 @@ Each skill is scored **0–10** from four independent evidence channels:
 
 | Channel | What it reads | Max weight |
 | --- | --- | --- |
-| **Coding platforms** | Problems solved, difficulty mix, contest rating, streak | 45% |
+| **Coding platforms** | Every solved problem, priced by difficulty and ranked against the batch — see below | 45% |
 | **Projects** | Shipped work using the skill; repo, live demo and depth all count | 44% |
 | **Certificates** | Tiered by issuer, with contest wins ranked above participation | 30% |
 | **Self-assessment** | The student's own rating of their subject knowledge | 26% |
@@ -64,6 +64,73 @@ The exact weights depend on the kind of skill:
 
 Every score carries a **confidence** (`Verified` / `Partial evidence` / `Self-reported`) and an
 **evidence trail** listing exactly what was counted and how much each item contributed.
+
+---
+
+## The coding-profile algorithm
+
+A student pastes a LeetCode or GeeksforGeeks handle. From there everything is worked out
+automatically — how many problems, in which languages, how hard each one was, and where that
+places them in the batch.
+
+**1. Ingest.** `codingFetchers.js` pulls what each platform exposes.
+
+| Platform | Problems | Difficulty | Languages | Topics |
+| --- | --- | --- | --- | --- |
+| **Codeforces** | Every solved problem individually | Exact per-problem rating (800–3500) | Exact, per submission | Exact |
+| **LeetCode** | Easy/medium/hard counts | Three buckets | Exact counts per language | Exact |
+| Everything else | Typed in once | Typed in | Typed in | — |
+
+Codeforces returns the language and difficulty of every accepted submission, so scoring there is
+exact. LeetCode's `languageProblemCount` gives real per-language solve counts even though the
+per-problem list is private.
+
+**2. Price each problem.** One point = one LeetCode Easy = one Codeforces 800.
+Harder problems scale superlinearly, `(rating / 800) ^ 2.2`:
+
+| Rating | 800 | 1200 | 1600 | 2000 | 2400 | 3000 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Points | 1.0 | 2.4 | 4.6 | 7.5 | 11.2 | 18.3 |
+
+That exponent is the point: a wall of trivial problems cannot out-score genuine hard ones. One
+2400 beats ten 800s. LeetCode buckets are priced Easy 1.0 / Medium 2.6 / Hard 5.5 on the same scale.
+
+**3. Total it up.** `raw = problem points + contest bonus (≤70) + streak bonus (≤25)`.
+Volume dominates by design; the bonuses are capped so neither one good contest nor a long streak of
+easy problems can carry a profile.
+
+**4. Rank against the batch.** This is what makes the score *relative to the average student*:
+
+- **Log transform** — `ln(1 + raw)`. Problem counts are heavily right-skewed; without this, a few
+  outliers drag the mean so far right that two thirds of the batch land "below average".
+- **Winsorise** the top and bottom 10% before measuring mean and spread, so one extreme student
+  cannot compress everyone else.
+- **Place** each student at `5 + 2z`, where `z` is standard deviations from the batch mean. The
+  average student scores exactly **5/10**, one deviation up is 7, two is 9.
+- **Blend** with an absolute curve for small batches: below 4 students the score is purely absolute,
+  fading to fully relative at 10. The first student to sign up is not told they are exactly average.
+
+**5. Split by language.** The same placement runs per language, against only the students who also
+write it — so "good at Java" means good compared to the other Java writers, not to the whole batch.
+Those per-language scores feed the language skill scores directly.
+
+Because a score depends on the batch, adding or updating any coding profile rescores everyone
+(`recomputeAllStudents`, a two-pass job: raw achievement first, placement second).
+
+### Worked example — the demo batch
+
+```
+9.2/10  p98  Arjun Menon     raw 2395   952 solved     ← rank #1
+8.2/10  p95  Rahul Verma     raw 1710   680 solved
+6.2/10  p73  Kavya Sharma    raw  876   358 solved
+5.2/10  p55  Priya Raghavan  raw  628   284 solved     ← ~batch average
+3.3/10  p19  Sneha Kulkarni  raw  321   165 solved
+1.3/10  p03  Aditya Bose     raw  164    96 solved
+                             batch average raw: 577.5
+```
+
+Arjun's Java specifically: **1891 problem points → 9.1/10**, ahead of 95% of the 5 students in the
+batch who write Java.
 
 ### Placement readiness (0–100)
 
@@ -173,7 +240,7 @@ file is missing.
 | `npm run dev:server` / `dev:client` | One at a time |
 | `npm run seed` | Wipe and reload the demo dataset |
 | `npm run build` | Production build of the client |
-| `npm test` | Skill-detection tests (22 cases, no server needed) |
+| `npm test` | Skill-detection + coding-algorithm tests (81 cases, no server needed) |
 | `npm run test:api` | Full API lifecycle tests (85 cases, needs the server running) |
 
 ### Tests
@@ -185,6 +252,11 @@ npm test
 `server/test/detection.test.mjs` guards the alias matching that maps free text to
 skills — half the cases are false positives that shipped at some point (a Java "REST API"
 project being credited to Node.js, `CSE` matching the C language, `HTML` matching ML).
+
+`server/test/coding.test.mjs` covers the coding algorithm: per-problem pricing, language
+normalisation (`GNU C++17 (64)` → `cpp`, never `c`), and the cohort maths — including the cases that
+break naive implementations: a batch of one, a batch where everyone is identical (division by zero),
+a 500k outlier, and making sure last place is not crushed to 0/10 for merely being last.
 
 ```bash
 npm run test:api

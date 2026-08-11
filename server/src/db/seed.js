@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs';
 import { col, COLLECTIONS, stamp, initDb, getDb } from './index.js';
-import { recomputeStudent } from '../services/studentService.js';
+import { recomputeAllStudents } from '../services/studentService.js';
 import { analyzeCertificate } from '../services/certAnalyzer.js';
 
 /**
@@ -330,6 +330,32 @@ const STUDENTS = [
   }
 ];
 
+const LANGUAGE_DISPLAY = {
+  java: 'Java', python: 'Python3', cpp: 'C++', c: 'C', javascript: 'JavaScript',
+  csharp: 'C#', kotlin: 'Kotlin', go: 'Go', rust: 'Rust', php: 'PHP', sql: 'MySQL'
+};
+
+/**
+ * Builds the per-language solved split a real platform fetch would return.
+ * The primary language takes the bulk of the solves, as it does in practice.
+ */
+function synthesizeDetail(profile, stats) {
+  const languages = profile.languages || [];
+  if (!languages.length) return null;
+
+  const total = stats.solved || 0;
+  const weights = languages.map((_, index) => (index === 0 ? 0.72 : 0.28 / (languages.length - 1)));
+
+  return {
+    languages: languages.map((slug, index) => ({
+      name: LANGUAGE_DISPLAY[slug] || slug,
+      solved: Math.max(1, Math.round(total * weights[index]))
+    })),
+    topics: [],
+    problems: []
+  };
+}
+
 async function seedAll() {
   const passwordHash = await bcrypt.hash(PASSWORD, 10);
 
@@ -361,13 +387,17 @@ async function seedAll() {
     }
 
     for (const profile of student.coding || []) {
+      const stats = { solved: 0, easy: 0, medium: 0, hard: 0, rating: 0, contests: 0, streak: 0, ...profile.stats };
       await col(COLLECTIONS.codingProfiles).insert(stamp({
         studentId: user._id,
         platform: profile.platform,
         handle: profile.handle,
         url: '',
         languages: profile.languages || [],
-        stats: { solved: 0, easy: 0, medium: 0, hard: 0, rating: 0, contests: 0, streak: 0, ...profile.stats },
+        stats,
+        // Mirrors the shape a live fetch returns, so the demo exercises the
+        // same auto-detection path real profiles do.
+        detail: synthesizeDetail(profile, stats),
         lastSyncedAt: null,
         syncStatus: 'manual',
         syncMessage: null
@@ -410,9 +440,11 @@ async function seedAll() {
         detectedSkills: []
       }));
     }
-
-    await recomputeStudent(user._id);
   }
+
+  // Scored in one pass at the end: coding scores are ranked against the batch,
+  // so nobody can be placed until every student exists.
+  await recomputeAllStudents();
 
   console.log(`[seed] created ${RECRUITERS.length} recruiters and ${STUDENTS.length} students (password: ${PASSWORD})`);
 }

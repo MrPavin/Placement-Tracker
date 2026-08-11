@@ -1,4 +1,5 @@
 import { SKILLS, skillMeta, detectSkills, ROLE_PRESETS } from './skillCatalog.js';
+import { rawAchievement, absoluteCodingScore } from './codingAnalyzer.js';
 
 /**
  * ===========================================================================
@@ -71,58 +72,33 @@ function recencyFactor(date) {
 
 // ---------------------------------------------------------------------------
 // Coding platforms
+//
+// Problem-level scoring, language detection and cohort ranking all live in
+// codingAnalyzer.js and cohort.js. What arrives here is the finished 0-10.
 // ---------------------------------------------------------------------------
 
-/** Converts one platform's raw stats into a 0-10 practice strength. */
-export function platformStrength(stats = {}) {
-  const easy = Number(stats.easy) || 0;
-  const medium = Number(stats.medium) || 0;
-  const hard = Number(stats.hard) || 0;
-  const solved = Number(stats.solved) || easy + medium + hard;
-
-  // If only a total was supplied, assume a typical 45/40/15 difficulty mix.
-  const weighted = easy + medium + hard > 0
-    ? easy * 1 + medium * 2.6 + hard * 5.5
-    : solved * (0.45 * 1 + 0.4 * 2.6 + 0.15 * 5.5);
-
-  const rating = Number(stats.rating) || 0;
-  let contestBonus = 0;
-  if (rating >= 2100) contestBonus = 22;
-  else if (rating >= 1800) contestBonus = 16;
-  else if (rating >= 1500) contestBonus = 10;
-  else if (rating >= 1200) contestBonus = 5;
-  contestBonus += Math.min(6, (Number(stats.contests) || 0) * 0.4);
-
-  const streakBonus = Math.min(6, (Number(stats.streak) || 0) / 10);
-
-  const strength = weighted / 20 + contestBonus / 3 + streakBonus;
-  return clamp(saturate(strength, 30));
-}
-
-/** Combines several platforms: the best one, plus a bonus for a proven second. */
-function combinedPlatformStrength(codingProfiles = []) {
-  const strengths = codingProfiles
-    .map((p) => ({ profile: p, strength: platformStrength(p.stats) }))
-    .sort((a, b) => b.strength - a.strength);
-  if (!strengths.length) return { value: 0, breakdown: [] };
-  const [best, second] = strengths;
-  const value = clamp(best.strength + (second ? second.strength * 0.3 : 0));
-  return { value, breakdown: strengths };
-}
-
-/** Languages a student actually practises on judges, as skill slugs. */
-function platformLanguages(codingProfiles = []) {
-  const byLanguage = new Map();
-  for (const profile of codingProfiles) {
-    const languages = Array.isArray(profile.languages) ? profile.languages : [];
-    languages.forEach((language, index) => {
-      const [detected] = detectSkills(language);
-      const slug = detected?.slug || String(language).toLowerCase();
-      const weight = index === 0 ? 1 : 0.82;
-      byLanguage.set(slug, Math.max(byLanguage.get(slug) || 0, weight));
-    });
+/**
+ * Falls back to a purely absolute coding score when no cohort placement was
+ * supplied (a single-student install, or any caller that has not built a
+ * snapshot). See cohort.js for the relative path.
+ */
+function standaloneCoding(codingProfiles = []) {
+  const achievement = rawAchievement(codingProfiles);
+  const byLanguage = {};
+  for (const [slug, points] of achievement.byLanguagePoints) {
+    byLanguage[slug] = absoluteCodingScore(points);
   }
-  return byLanguage;
+  return {
+    score: absoluteCodingScore(achievement.raw),
+    byLanguage,
+    raw: achievement.raw,
+    solvedCount: achievement.solvedCount,
+    volumePoints: achievement.volumePoints,
+    topics: achievement.topics,
+    analyses: achievement.analyses,
+    percentile: null,
+    mode: 'absolute'
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -229,19 +205,20 @@ export function computeSkillScores({
   codingProfiles = [],
   assessments = [],
   profile = null
-} = {}) {
+} = {}, { coding: injectedCoding = null } = {}) {
   const selfBySlug = new Map(
     assessments.map((a) => [String(a.skillSlug).toLowerCase(), clamp(Number(a.level) || 0)])
   );
 
-  const platform = combinedPlatformStrength(codingProfiles);
-  const languages = platformLanguages(codingProfiles);
+  // Cohort-relative when a placement was supplied, absolute otherwise.
+  const coding = injectedCoding || standaloneCoding(codingProfiles);
+  const languageScores = coding.byLanguage || {};
 
   // Which skills are worth scoring at all: anything claimed or evidenced.
   const relevantSlugs = new Set(selfBySlug.keys());
   certificates.forEach((c) => certificateSkills(c).forEach((_, slug) => relevantSlugs.add(slug)));
   projects.forEach((p) => projectSkills(p).forEach((_, slug) => relevantSlugs.add(slug)));
-  languages.forEach((_, slug) => relevantSlugs.add(slug));
+  Object.keys(languageScores).forEach((slug) => relevantSlugs.add(slug));
   if (codingProfiles.length) {
     relevantSlugs.add('dsa');
     relevantSlugs.add('oops');
@@ -265,11 +242,13 @@ export function computeSkillScores({
 
     if (meta.codingCore) {
       platformApplies = true;
-      platformScore = platform.value;
+      platformScore = coding.score;
       weights = { ...CHANNEL_WEIGHTS.core };
-    } else if (meta.codingLanguage && languages.has(slug)) {
+    } else if (meta.codingLanguage && languageScores[slug] != null) {
+      // The language score comes from problems actually solved in that
+      // language, ranked against the students who also write it.
       platformApplies = true;
-      platformScore = clamp(platform.value * languages.get(slug));
+      platformScore = clamp(languageScores[slug]);
       weights = { ...CHANNEL_WEIGHTS.language };
     } else {
       // Either an applied skill, or a language the student never practises on
@@ -278,15 +257,15 @@ export function computeSkillScores({
     }
 
     if (platformApplies) {
-      platformEvidence = platform.breakdown
-        .filter((entry) => meta.codingCore || (entry.profile.languages || []).some((l) => detectSkills(l)[0]?.slug === slug))
+      platformEvidence = (coding.analyses || [])
+        .filter((entry) => meta.codingCore || entry.byLanguagePoints?.has?.(slug) || entry.byLanguagePoints?.[slug])
         .map((entry) => ({
           type: 'platform',
-          label: `${prettyPlatform(entry.profile.platform)} · ${entry.profile.handle}`,
-          detail: describeStats(entry.profile.stats),
-          weight: round1(entry.strength),
-          verified: !!entry.profile.lastSyncedAt,
-          date: entry.profile.lastSyncedAt || entry.profile.updatedAt
+          label: `${prettyPlatform(entry.platform)} · ${entry.handle}`,
+          detail: `${entry.solvedCount} solved · ${entry.volumePoints} problem points${entry.rating ? ` · rating ${entry.rating}` : ''}`,
+          weight: round1(platformScore),
+          verified: !!entry.exact,
+          date: null
         }));
     }
 
@@ -357,21 +336,43 @@ export function computeSkillScores({
 
   skills.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
 
+  const analysisByPlatform = new Map((coding.analyses || []).map((entry) => [entry.platform, entry]));
+
   return {
     skills,
     coding: {
-      strength: round1(platform.value),
-      platforms: platform.breakdown.map(({ profile, strength }) => ({
-        platform: profile.platform,
-        handle: profile.handle,
-        url: profile.url,
-        strength: round1(strength),
-        stats: profile.stats || {},
-        languages: profile.languages || [],
-        lastSyncedAt: profile.lastSyncedAt || null
-      }))
+      // The headline 0-10, cohort-relative when a placement was supplied.
+      strength: round1(coding.score),
+      mode: coding.mode || 'absolute',
+      percentile: coding.percentile ?? null,
+      z: coding.z ?? null,
+      cohortRank: coding.cohortRank ?? null,
+      cohortSize: coding.cohortSize ?? null,
+      cohortAverageRaw: coding.cohortAverageRaw ?? 0,
+      raw: coding.raw ?? 0,
+      solvedCount: coding.solvedCount ?? 0,
+      volumePoints: coding.volumePoints ?? 0,
+      byLanguage: coding.byLanguage || {},
+      languageBreakdown: coding.languageBreakdown || [],
+      topics: coding.topics || [],
+      platforms: codingProfiles.map((profile) => {
+        const analysis = analysisByPlatform.get(profile.platform);
+        return {
+          platform: profile.platform,
+          handle: profile.handle,
+          url: profile.url,
+          solved: analysis?.solvedCount ?? (profile.stats?.solved || 0),
+          problemPoints: analysis?.volumePoints ?? 0,
+          exact: !!analysis?.exact,
+          hardestProblems: analysis?.hardestProblems || [],
+          stats: profile.stats || {},
+          languages: profile.languages || [],
+          detectedLanguages: (profile.detail?.languages || []).slice(0, 8),
+          lastSyncedAt: profile.lastSyncedAt || null
+        };
+      })
     },
-    readiness: computeReadiness({ skills, platform: platform.value, certificates, projects, profile })
+    readiness: computeReadiness({ skills, platform: coding.score, certificates, projects, profile })
   };
 }
 

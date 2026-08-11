@@ -7,6 +7,7 @@ import {
   Textarea, Select, Spinner, Section, EmptyState, LoadingBlock, Tabs
 } from '../../components/ui.jsx';
 import { ChartTooltip } from '../student/Dashboard.jsx';
+import CodingStanding, { LanguageBreakdown, HardestProblems } from '../../components/CodingStanding.jsx';
 import { api } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { useToast } from '../../lib/toast.jsx';
@@ -408,39 +409,71 @@ function CodingTab({ coding }) {
   if (!coding.platforms.length) {
     return <EmptyState icon="code" title="No coding profiles" body="This student hasn't linked any judge platforms." />;
   }
+
   return (
-    <div className="grid gap-4 md:grid-cols-2">
-      {coding.platforms.map((platform) => (
-        <Card key={platform.platform} className="p-5">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <p className="font-semibold">{PLATFORM_COPY[platform.platform] || platform.platform}</p>
-              <a href={platform.url} target="_blank" rel="noreferrer" className="text-xs text-brand hover:underline">
-                @{platform.handle}
-              </a>
-            </div>
-            <span className="font-mono text-xl font-bold" style={{ color: scoreColor(platform.strength) }}>
-              {platform.strength}<span className="text-xs text-faint">/10</span>
-            </span>
-          </div>
-          <div className="mt-4 grid grid-cols-4 gap-2 text-center">
-            {[
-              { label: 'Solved', value: platform.stats.solved || 0 },
-              { label: 'Medium', value: platform.stats.medium || 0 },
-              { label: 'Hard', value: platform.stats.hard || 0 },
-              { label: 'Rating', value: platform.stats.rating || '—' }
-            ].map((cell) => (
-              <div key={cell.label} className="rounded-lg border border-[rgb(var(--line)/0.1)] px-1 py-2">
-                <p className="text-[10px] font-semibold uppercase tracking-wide text-faint">{cell.label}</p>
-                <p className="mt-0.5 font-mono text-sm font-bold tabular-nums">{cell.value}</p>
+    <div className="space-y-5">
+      <Section title="Standing in the batch" subtitle="Coding scores are ranked against every other student, so 5/10 is exactly average.">
+        <CodingStanding coding={coding} compact />
+      </Section>
+
+      {coding.languageBreakdown?.length > 0 && (
+        <Section title="Languages, detected from their solves" subtitle="Each language ranked against the students who also write it.">
+          <LanguageBreakdown breakdown={coding.languageBreakdown} title="Verified language activity" />
+        </Section>
+      )}
+
+      <Section title="Linked platforms">
+        <div className="grid gap-4 md:grid-cols-2">
+          {coding.platforms.map((platform) => (
+            <Card key={platform.platform} className="p-5">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="font-semibold">{PLATFORM_COPY[platform.platform] || platform.platform}</p>
+                  <a href={platform.url} target="_blank" rel="noreferrer" className="text-xs text-brand hover:underline">
+                    @{platform.handle}
+                  </a>
+                </div>
+                <div className="text-right">
+                  <span className="font-mono text-xl font-bold" style={{ color: scoreColor(Math.min(10, platform.problemPoints / 100)) }}>
+                    {platform.problemPoints}
+                  </span>
+                  <p className="text-[10px] text-faint">problem points</p>
+                </div>
               </div>
-            ))}
-          </div>
-          {platform.languages?.length > 0 && (
-            <p className="mt-3 text-[11px] text-faint">Solves in: {platform.languages.join(', ')}</p>
-          )}
-        </Card>
-      ))}
+
+              <div className="mt-4 grid grid-cols-4 gap-2 text-center">
+                {[
+                  { label: 'Solved', value: platform.solved || 0 },
+                  { label: 'Medium', value: platform.stats.medium || 0 },
+                  { label: 'Hard', value: platform.stats.hard || 0 },
+                  { label: 'Rating', value: platform.stats.rating || '—' }
+                ].map((cell) => (
+                  <div key={cell.label} className="rounded-lg border border-[rgb(var(--line)/0.1)] px-1 py-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-faint">{cell.label}</p>
+                    <p className="mt-0.5 font-mono text-sm font-bold tabular-nums">{cell.value}</p>
+                  </div>
+                ))}
+              </div>
+
+              {platform.detectedLanguages?.length > 0 && (
+                <div className="mt-3.5 flex flex-wrap gap-1.5">
+                  {platform.detectedLanguages.map((language) => (
+                    <span key={language.name} className="rounded-full border border-[rgb(var(--line)/0.14)] px-2 py-0.5 text-[10px] font-semibold text-muted">
+                      {language.name}<span className="ml-1 font-mono text-faint">{language.solved}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <HardestProblems problems={platform.hardestProblems} />
+
+              {platform.exact && (
+                <p className="mt-3 text-[11px] text-success">Scored problem by problem from the platform's own difficulty ratings</p>
+              )}
+            </Card>
+          ))}
+        </div>
+      </Section>
     </div>
   );
 }
